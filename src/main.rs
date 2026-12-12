@@ -82,6 +82,9 @@ location = "nbg1"
 image = "ubuntu-24.04"
 # Name of the SSH key in Hetzner Cloud
 ssh_key_name = "my-ssh-key"
+# Optional: ID of a persistent Hetzner Volume for the runner cache (see README).
+# Must be in the same location, unattached and formatted ext4.
+# volume_id = 12345678
 
 [runner]
 # Name of the server in Hetzner Cloud
@@ -91,6 +94,9 @@ min_lifetime_minutes = 20
 # Polling interval in seconds (10-300). Each poll makes about one GitLab API
 # request per project, so keep this high enough for GitLab's rate limits.
 poll_interval_seconds = 30
+# Days after their last write before cache entries on the volume are deleted
+# (only used with hetzner.volume_id)
+# cache_expiry_days = 30
 "#;
 
 /// Returns true if compiled in debug mode.
@@ -177,7 +183,11 @@ async fn main() -> Result<()> {
     let hetzner_client = HetznerClient::new(&config.hetzner);
 
     // Generate cloud-init template
-    let cloud_init = generate_cloud_init(&runner_config);
+    let cloud_init = generate_cloud_init(
+        &runner_config,
+        config.hetzner.volume_id,
+        config.runner.cache_expiry_days,
+    );
 
     // Load orchestrator state with persistence
     let mut state =
@@ -185,6 +195,11 @@ async fn main() -> Result<()> {
 
     // Verify that saved state matches Hetzner
     verify_state_with_hetzner(&hetzner_client, &config.runner.name, &mut state).await?;
+
+    // Verify the cache volume (fail fast if it is missing or in the wrong location)
+    if let Some(volume_id) = config.hetzner.volume_id {
+        verify_cache_volume(&hetzner_client, volume_id, &state).await?;
+    }
 
     // Polling interval (Debug: 15s, Release: from config)
     let poll_interval_secs = if is_debug_build() {
@@ -290,6 +305,43 @@ async fn verify_state_with_hetzner(
         // All OK - no server
         (None, None) => {
             info!("No server active - state is consistent");
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies the cache volume at startup.
+///
+/// Fails if the volume doesn't exist or is in a different location. Warns if it
+/// is attached to a server other than our current runner, as server creation
+/// will then fail until it is detached.
+async fn verify_cache_volume(
+    hetzner_client: &HetznerClient,
+    volume_id: u64,
+    state: &OrchestratorState,
+) -> Result<()> {
+    let volume = hetzner_client
+        .verify_volume(volume_id)
+        .await
+        .context("Error verifying cache volume")?;
+
+    let runner_server_id = state.runner.as_ref().map(|r| r.server_id);
+    match volume.server {
+        Some(server_id) if Some(server_id) != runner_server_id => {
+            warn!(
+                "Cache volume {} is attached to another server (ID: {}) - creating a runner will fail until it is detached",
+                volume_id, server_id
+            );
+        }
+        Some(server_id) => {
+            info!(
+                "Cache volume {} is attached to the current runner (ID: {})",
+                volume_id, server_id
+            );
+        }
+        None => {
+            info!("Cache volume {} is not attached - ready to use", volume_id);
         }
     }
 

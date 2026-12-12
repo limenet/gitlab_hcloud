@@ -57,6 +57,10 @@ pub struct HetznerConfig {
     pub image: String,
     /// Name of the SSH key in Hetzner Cloud
     pub ssh_key_name: String,
+    /// Optional ID of a persistent, pre-formatted (ext4) Hetzner Volume that
+    /// holds the GitLab Runner cache. It is attached at server creation and
+    /// mounted at `/mnt/cache`. If absent, no volume is used.
+    pub volume_id: Option<u64>,
 }
 
 /// Runner-specific configuration.
@@ -70,6 +74,10 @@ pub struct RunnerConfig {
     /// Polling interval in seconds
     #[serde(default = "default_poll_interval")]
     pub poll_interval_seconds: u64,
+    /// Days after their last write (mtime) before cache entries on the
+    /// cache volume are deleted. Only used when `hetzner.volume_id` is set.
+    #[serde(default = "default_cache_expiry_days")]
+    pub cache_expiry_days: u32,
 }
 
 /// Default value for minimum lifetime: 20 minutes
@@ -86,6 +94,15 @@ fn default_poll_interval() -> u64 {
 fn default_project_refresh() -> u64 {
     10
 }
+
+/// Default value for cache expiry: 30 days
+fn default_cache_expiry_days() -> u32 {
+    30
+}
+
+/// Lowest accepted cache expiry. `find -mtime +0` would delete everything
+/// older than a day, so 0 is raised to this value.
+const MIN_CACHE_EXPIRY_DAYS: u32 = 1;
 
 /// Lowest accepted polling interval, to stay within GitLab API rate limits.
 const MIN_POLL_INTERVAL_SECONDS: u64 = 10;
@@ -123,10 +140,24 @@ impl Config {
             config.runner.poll_interval_seconds = MAX_POLL_INTERVAL_SECONDS;
         }
 
+        if config.runner.cache_expiry_days < MIN_CACHE_EXPIRY_DAYS {
+            warn!(
+                "cache_expiry_days = {} is too low, using {}",
+                config.runner.cache_expiry_days, MIN_CACHE_EXPIRY_DAYS
+            );
+            config.runner.cache_expiry_days = MIN_CACHE_EXPIRY_DAYS;
+        }
+
         info!("Configuration loaded successfully");
         info!("  GitLab URL: {}", config.gitlab.url);
         info!("  Hetzner server type: {}", config.hetzner.server_type);
         info!("  Runner name: {}", config.runner.name);
+        if let Some(volume_id) = config.hetzner.volume_id {
+            info!(
+                "  Cache volume: {} (expiry: {} days)",
+                volume_id, config.runner.cache_expiry_days
+            );
+        }
 
         Ok(config)
     }
@@ -158,5 +189,47 @@ mod tests {
         assert_eq!(default_min_lifetime(), 20);
         assert_eq!(default_poll_interval(), 30);
         assert_eq!(default_project_refresh(), 10);
+        assert_eq!(default_cache_expiry_days(), 30);
+    }
+
+    const MINIMAL_CONFIG: &str = r#"
+[gitlab]
+url = "https://gitlab.example.com"
+token = "glpat-test"
+
+[hetzner]
+token = "hcloud-test"
+server_type = "ccx23"
+location = "nbg1"
+image = "ubuntu-24.04"
+ssh_key_name = "my-ssh-key"
+
+[runner]
+name = "flexi-runner"
+"#;
+
+    #[test]
+    fn test_volume_defaults() {
+        let config: Config = toml::from_str(MINIMAL_CONFIG).unwrap();
+
+        assert_eq!(config.hetzner.volume_id, None);
+        assert_eq!(config.runner.cache_expiry_days, 30);
+    }
+
+    #[test]
+    fn test_volume_explicit_values() {
+        let content = MINIMAL_CONFIG
+            .replace(
+                "ssh_key_name = \"my-ssh-key\"",
+                "ssh_key_name = \"my-ssh-key\"\nvolume_id = 12345678",
+            )
+            .replace(
+                "name = \"flexi-runner\"",
+                "name = \"flexi-runner\"\ncache_expiry_days = 14",
+            );
+        let config: Config = toml::from_str(&content).unwrap();
+
+        assert_eq!(config.hetzner.volume_id, Some(12345678));
+        assert_eq!(config.runner.cache_expiry_days, 14);
     }
 }

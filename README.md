@@ -10,6 +10,7 @@ Automatic provisioning of Hetzner Cloud servers as GitLab CI runners - **pay onl
 - **State persistence** - survives restarts without data loss
 - **CSV logging** - documents all server starts/stops with reason and duration
 - **Rotating log files** - daily rotation
+- **Optional persistent cache volume** - the GitLab Runner cache survives server re-creation, with automatic expiry
 
 ## Architecture
 
@@ -103,12 +104,72 @@ server_type = "ccx23"      # AMD dedicated CPU
 location = "nbg1"          # Nuremberg
 image = "ubuntu-24.04"
 ssh_key_name = "my-ssh-key"
+# volume_id = 12345678     # optional: persistent cache volume (see below)
 
 [runner]
 name = "flexi-runner"
 min_lifetime_minutes = 20  # Minimum runtime
 poll_interval_seconds = 30  # 10-300
+# cache_expiry_days = 30    # cache entries are deleted this long after their last write
 ```
+
+## Persistent cache volume
+
+By default, the GitLab Runner cache lives on the server's local disk and is lost every time the
+server is deleted. Optionally, a [Hetzner Volume](https://docs.hetzner.com/cloud/volumes/overview)
+can hold the cache instead. It is attached to every new runner server and keeps the cache
+between servers. Docker's data-root (images, containers) stays on the local disk.
+
+### 1. Create the volume (once)
+
+Create the volume in the **same location** as `hetzner.location`. Leave it **unattached** and
+format it as **ext4**, either in the Hetzner Cloud Console or with the `hcloud` CLI:
+
+```bash
+hcloud volume create --name runner-cache --size 50 --location nbg1 --format ext4
+```
+
+The orchestrator never formats the volume; it only mounts it.
+
+### 2. Configure the orchestrator
+
+Put the volume's ID in `config/config.toml`:
+
+```toml
+[hetzner]
+volume_id = 12345678
+
+[runner]
+cache_expiry_days = 30  # optional, default 30
+```
+
+On startup, the orchestrator checks that the volume exists and is in `hetzner.location`, and
+exits with an error if not. It logs a warning if the volume is attached to another server.
+
+### 3. Configure the runner
+
+In `config/runner.toml`, point the cache at the volume. cloud-init mounts it at `/mnt/cache` on
+the server:
+
+```toml
+[runners.docker]
+  cache_dir = "/cache"
+  volumes = ["/mnt/cache:/cache"]
+```
+
+Remove any `[runners.cache]` section (e.g. S3), so the runner uses the local cache directory.
+
+### Notes
+
+- **One volume = one runner at a time.** A Hetzner Volume can only be attached to one server. If it
+  is attached elsewhere, server creation fails until it is detached.
+- **Expiry is based on the last write (mtime)**, matching S3 lifecycle semantics: a cache entry
+  is deleted `cache_expiry_days` after it was last written, even if jobs still read it. Empty
+  directories are removed afterwards. Expiry runs on every server boot (before the runner
+  starts) and daily via `/etc/cron.daily`.
+- If the volume can't be mounted, an error is logged to the server console, and the runner still
+  starts without a persistent cache.
+- Deleting the server doesn't delete the volume: Hetzner detaches it automatically.
 
 ## Debug vs Release
 

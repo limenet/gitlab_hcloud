@@ -5,7 +5,7 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::config::HetznerConfig;
 
@@ -29,6 +29,18 @@ pub enum HetznerError {
 
     #[error("Invalid API response: {0}")]
     Parse(String),
+
+    #[error("Cache volume {0} not found in Hetzner Cloud (check hetzner.volume_id)")]
+    VolumeNotFound(u64),
+
+    #[error(
+        "Cache volume {volume_id} is in location '{volume_location}', but servers are created in '{configured}' (hetzner.location) - volumes can only be attached within the same location"
+    )]
+    VolumeLocationMismatch {
+        volume_id: u64,
+        volume_location: String,
+        configured: String,
+    },
 }
 
 /// Hetzner server information.
@@ -68,6 +80,28 @@ pub struct SshKey {
     pub id: u64,
 }
 
+/// Hetzner volume information.
+#[derive(Debug, Deserialize, Clone)]
+pub struct Volume {
+    /// Volume ID
+    pub id: u64,
+    /// Volume name
+    pub name: String,
+    /// ID of the server the volume is attached to, if any
+    pub server: Option<u64>,
+    /// Location of the volume
+    pub location: VolumeLocation,
+    /// Filesystem the volume was formatted with via the API (None if unknown)
+    pub format: Option<String>,
+}
+
+/// Location of a volume.
+#[derive(Debug, Deserialize, Clone)]
+pub struct VolumeLocation {
+    /// Location name (e.g., "nbg1")
+    pub name: String,
+}
+
 /// Request body for server creation.
 #[derive(Debug, Serialize)]
 struct CreateServerRequest {
@@ -77,6 +111,11 @@ struct CreateServerRequest {
     location: String,
     ssh_keys: Vec<u64>,
     user_data: String,
+    /// Volumes to attach at creation time (omitted when None)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volumes: Option<Vec<u64>>,
+    /// Always false: the volume is mounted via cloud-init instead
+    automount: bool,
 }
 
 /// API response for server creation.
@@ -89,6 +128,12 @@ struct CreateServerResponse {
 #[derive(Debug, Deserialize)]
 struct ServersResponse {
     servers: Vec<Server>,
+}
+
+/// API response for a single volume.
+#[derive(Debug, Deserialize)]
+struct VolumeResponse {
+    volume: Volume,
 }
 
 /// API response for SSH key list.
@@ -268,7 +313,13 @@ impl HetznerClient {
             location: self.config.location.clone(),
             ssh_keys: vec![ssh_key_id],
             user_data: user_data.to_string(),
+            volumes: self.config.volume_id.map(|id| vec![id]),
+            automount: false,
         };
+
+        if let Some(volume_id) = self.config.volume_id {
+            info!("  Attaching cache volume: {}", volume_id);
+        }
 
         let response: CreateServerResponse = self.post("/servers", &request).await?;
 
@@ -284,7 +335,55 @@ impl HetznerClient {
         Ok(response.server)
     }
 
+    /// Verifies that the cache volume exists and is usable by our servers.
+    ///
+    /// Fails if the volume doesn't exist or is in a different location than
+    /// `hetzner.location`. Whether it is attached elsewhere is left to the caller,
+    /// which knows the current runner server.
+    ///
+    /// # Arguments
+    /// * `volume_id` - ID of the volume to check
+    ///
+    /// # Returns
+    /// The volume information
+    pub async fn verify_volume(&self, volume_id: u64) -> Result<Volume, HetznerError> {
+        info!("Verifying cache volume: {}", volume_id);
+
+        let endpoint = format!("/volumes/{}", volume_id);
+        let volume = match self.get::<VolumeResponse>(&endpoint).await {
+            Ok(response) => response.volume,
+            Err(HetznerError::Api { status: 404, .. }) => {
+                return Err(HetznerError::VolumeNotFound(volume_id))
+            }
+            Err(e) => return Err(e),
+        };
+
+        if volume.location.name != self.config.location {
+            return Err(HetznerError::VolumeLocationMismatch {
+                volume_id,
+                volume_location: volume.location.name,
+                configured: self.config.location.clone(),
+            });
+        }
+
+        if let Some(format) = volume.format.as_deref().filter(|f| *f != "ext4") {
+            warn!(
+                "Cache volume {} is formatted as '{}', but ext4 is expected - mounting may fail",
+                volume_id, format
+            );
+        }
+
+        info!(
+            "Cache volume verified: {} (ID: {}, location: {})",
+            volume.name, volume.id, volume.location.name
+        );
+        Ok(volume)
+    }
+
     /// Deletes a server by its ID.
+    ///
+    /// Attached volumes are not deleted: Hetzner detaches them automatically,
+    /// so the cache volume survives the server.
     ///
     /// # Arguments
     /// * `server_id` - ID of the server to delete
@@ -300,4 +399,51 @@ impl HetznerClient {
 
     // NOTE: `delete_server_by_name()` and `get_server_status()` were removed -
     // not needed in this context, as server ID is stored in state.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(volumes: Option<Vec<u64>>) -> CreateServerRequest {
+        CreateServerRequest {
+            name: "flexi-runner".to_string(),
+            server_type: "ccx23".to_string(),
+            image: "ubuntu-24.04".to_string(),
+            location: "nbg1".to_string(),
+            ssh_keys: vec![1],
+            user_data: "#cloud-config".to_string(),
+            volumes,
+            automount: false,
+        }
+    }
+
+    #[test]
+    fn test_create_server_request_without_volume() {
+        let json = serde_json::to_value(request(None)).unwrap();
+
+        assert!(json.get("volumes").is_none());
+        assert_eq!(json["automount"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn test_create_server_request_with_volume() {
+        let json = serde_json::to_value(request(Some(vec![123]))).unwrap();
+
+        assert_eq!(json["volumes"], serde_json::json!([123]));
+        assert_eq!(json["automount"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn test_volume_response_parsing() {
+        let body = r#"{"volume": {"id": 42, "name": "runner-cache", "server": null,
+            "location": {"id": 1, "name": "nbg1"}, "format": "ext4", "size": 50,
+            "linux_device": "/dev/disk/by-id/scsi-0HC_Volume_42", "status": "available"}}"#;
+        let response: VolumeResponse = serde_json::from_str(body).unwrap();
+
+        assert_eq!(response.volume.id, 42);
+        assert_eq!(response.volume.server, None);
+        assert_eq!(response.volume.location.name, "nbg1");
+        assert_eq!(response.volume.format.as_deref(), Some("ext4"));
+    }
 }

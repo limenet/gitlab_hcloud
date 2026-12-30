@@ -65,6 +65,9 @@ pub struct HetznerConfig {
     /// runner server at creation, so its public IPv4 stays the same. If absent,
     /// each server gets a new random IPv4.
     pub primary_ipv4_id: Option<u64>,
+    /// Optional ID of a Hetzner Firewall that is applied to every runner server at
+    /// creation. If absent, servers are created without a firewall.
+    pub firewall_id: Option<u64>,
 }
 
 /// Runner-specific configuration.
@@ -165,6 +168,9 @@ impl Config {
         if let Some(primary_ipv4_id) = config.hetzner.primary_ipv4_id {
             info!("  Primary IPv4: {}", primary_ipv4_id);
         }
+        if let Some(firewall_id) = config.hetzner.firewall_id {
+            info!("  Firewall: {}", firewall_id);
+        }
 
         Ok(config)
     }
@@ -256,5 +262,23 @@ name = "flexi-runner"
         let config: Config = toml::from_str(&content).unwrap();
 
         assert_eq!(config.hetzner.primary_ipv4_id, Some(87654321));
+    }
+
+    #[test]
+    fn test_firewall_default() {
+        let config: Config = toml::from_str(MINIMAL_CONFIG).unwrap();
+
+        assert_eq!(config.hetzner.firewall_id, None);
+    }
+
+    #[test]
+    fn test_firewall_explicit_value() {
+        let content = MINIMAL_CONFIG.replace(
+            "ssh_key_name = \"my-ssh-key\"",
+            "ssh_key_name = \"my-ssh-key\"\nfirewall_id = 1234567",
+        );
+        let config: Config = toml::from_str(&content).unwrap();
+
+        assert_eq!(config.hetzner.firewall_id, Some(1234567));
     }
 }

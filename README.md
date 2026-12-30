@@ -12,6 +12,7 @@ Automatic provisioning of Hetzner Cloud servers as GitLab CI runners - **pay onl
 - **Rotating log files** - daily rotation
 - **Optional persistent cache volume** - the GitLab Runner cache survives server re-creation, with automatic expiry
 - **Optional static IPv4 address** - every runner server has the same public IPv4, e.g. for firewall rules
+- **Optional firewall** - a Hetzner Firewall is applied to every runner server at creation
 
 ## Architecture
 
@@ -107,6 +108,7 @@ image = "ubuntu-24.04"
 ssh_key_name = "my-ssh-key"
 # volume_id = 12345678     # optional: persistent cache volume (see below)
 # primary_ipv4_id = 87654321  # optional: static IPv4 address (see below)
+# firewall_id = 1234567    # optional, recommended: firewall for the runner (see below)
 
 [runner]
 name = "flexi-runner"
@@ -218,6 +220,63 @@ takes effect with the next server.
 - **Only IPv4 is fixed.** The IPv6 address still changes with each server, so connections to other
   servers must use IPv4 for the firewall rule to match.
 - Deleting the server doesn't delete the Primary IP: Hetzner unassigns it automatically.
+
+## Firewall
+
+By default, runner servers are created **without a firewall**, so SSH and any port published by a CI
+job are reachable from the whole internet. Optionally, a
+[Hetzner Firewall](https://docs.hetzner.com/cloud/firewalls/overview) can be applied to every runner
+server at creation. This is recommended, especially together with a
+[static IPv4 address](#static-ipv4-address) that other servers trust.
+
+### 1. Create the firewall (once)
+
+Create the firewall in the **same Hetzner project** as the runner, either in the Hetzner Cloud
+Console or with the `hcloud` CLI:
+
+```bash
+hcloud firewall create --name gitlab-runner
+```
+
+Without any rules, it blocks all inbound and allows all outbound traffic. This is all the runner
+needs, as it only makes outgoing connections. To access the runner via SSH yourself, allow only your
+own IP address:
+
+```bash
+hcloud firewall add-rule gitlab-runner --direction in --protocol tcp --port 22 --source-ips <your-ip>/32
+```
+
+The orchestrator never creates, changes or deletes the firewall; it only applies it to new servers.
+
+### 2. Configure the orchestrator
+
+Put the firewall's ID in `config/config.toml`:
+
+```toml
+[hetzner]
+firewall_id = 1234567
+```
+
+On startup, the orchestrator checks that the firewall exists, and exits with an error if not. It
+also logs the number of inbound and outbound rules.
+
+If a runner server is already running without the firewall, a warning is logged and the server is
+left as it is. The firewall takes effect with the next server. To protect the running server right
+away, apply the firewall yourself:
+
+```bash
+hcloud firewall apply-to-resource gitlab-runner --type server --server flexi-runner
+```
+
+### Notes
+
+- **Don't add outbound rules unless you need them.** As soon as there is one, all other outbound
+  traffic is blocked, including what the runner needs to install Docker and reach GitLab.
+- If the firewall can't be applied, server creation fails and is retried on the next poll. The
+  orchestrator never creates a server without the configured firewall.
+- The firewall covers public IPv4 and IPv6, but not traffic in private Hetzner Networks.
+- **It doesn't restrict CI jobs.** They connect from the runner's IP address, so any job can reach
+  whatever trusts that address. Limit who can run jobs on the runner, e.g. with protected branches.
 
 ## Debug vs Release
 

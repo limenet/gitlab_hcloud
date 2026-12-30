@@ -63,6 +63,9 @@ pub enum HetznerError {
         "Primary IP {0} has auto_delete enabled and would be deleted together with the runner server - disable auto_delete on the Primary IP first"
     )]
     PrimaryIpAutoDelete(u64),
+
+    #[error("Firewall {0} not found in Hetzner Cloud (check hetzner.firewall_id)")]
+    FirewallNotFound(u64),
 }
 
 /// Hetzner server information.
@@ -154,6 +157,64 @@ impl PrimaryIp {
     }
 }
 
+/// Hetzner Firewall information.
+#[derive(Debug, Deserialize, Clone)]
+pub struct Firewall {
+    /// Firewall ID
+    pub id: u64,
+    /// Firewall name
+    pub name: String,
+    /// Inbound and outbound rules
+    pub rules: Vec<FirewallRule>,
+    /// Resources the firewall is applied to
+    pub applied_to: Vec<FirewallResource>,
+}
+
+/// Rule of a firewall. Only the direction is needed.
+#[derive(Debug, Deserialize, Clone)]
+pub struct FirewallRule {
+    /// Traffic direction ("in" or "out")
+    pub direction: String,
+}
+
+/// Resource a firewall is applied to: a server, or a label selector with the
+/// servers it matches.
+#[derive(Debug, Deserialize, Clone)]
+pub struct FirewallResource {
+    /// The server, if the firewall is applied to it directly
+    pub server: Option<FirewallServer>,
+    /// The matching servers, if the firewall is applied via a label selector
+    pub applied_to_resources: Option<Vec<FirewallResource>>,
+}
+
+/// Server a firewall is applied to.
+#[derive(Debug, Deserialize, Clone)]
+pub struct FirewallServer {
+    /// Server ID
+    pub id: u64,
+}
+
+impl Firewall {
+    /// Returns the number of rules for the given direction ("in" or "out").
+    pub fn rule_count(&self, direction: &str) -> usize {
+        self.rules
+            .iter()
+            .filter(|rule| rule.direction == direction)
+            .count()
+    }
+
+    /// Returns true if the firewall is applied to the given server, either
+    /// directly or via a label selector.
+    pub fn is_applied_to_server(&self, server_id: u64) -> bool {
+        self.applied_to
+            .iter()
+            .flat_map(|resource| {
+                std::iter::once(resource).chain(resource.applied_to_resources.iter().flatten())
+            })
+            .any(|resource| resource.server.as_ref().is_some_and(|s| s.id == server_id))
+    }
+}
+
 /// Request body for server creation.
 #[derive(Debug, Serialize)]
 struct CreateServerRequest {
@@ -171,6 +232,16 @@ struct CreateServerRequest {
     /// Public network options (omitted when None, i.e. Hetzner's defaults apply)
     #[serde(skip_serializing_if = "Option::is_none")]
     public_net: Option<CreateServerPublicNet>,
+    /// Firewalls to apply at creation time (omitted when None)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firewalls: Option<Vec<CreateServerFirewall>>,
+}
+
+/// Firewall reference for server creation.
+#[derive(Debug, Serialize)]
+struct CreateServerFirewall {
+    /// ID of the firewall
+    firewall: u64,
 }
 
 /// Public network options for server creation with a persistent Primary IPv4.
@@ -217,6 +288,12 @@ struct PrimaryIpResponse {
     primary_ip: PrimaryIp,
 }
 
+/// API response for a single firewall.
+#[derive(Debug, Deserialize)]
+struct FirewallResponse {
+    firewall: Firewall,
+}
+
 /// API response for SSH key list.
 #[derive(Debug, Deserialize)]
 struct SshKeysResponse {
@@ -261,6 +338,23 @@ fn validate_primary_ip(
     }
 
     Ok(primary_ip)
+}
+
+/// Validates the API result for the configured firewall.
+///
+/// Fails if the firewall doesn't exist. Free of HTTP calls, so it can be tested
+/// on its own.
+fn validate_firewall(
+    firewall_id: u64,
+    result: Result<FirewallResponse, HetznerError>,
+) -> Result<Firewall, HetznerError> {
+    match result {
+        Ok(response) => Ok(response.firewall),
+        Err(HetznerError::Api { status: 404, .. }) => {
+            Err(HetznerError::FirewallNotFound(firewall_id))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Hetzner API client.
@@ -416,7 +510,8 @@ impl HetznerClient {
     ///
     /// If a Primary IPv4 is configured but can't be assigned (e.g. the previous
     /// server is still being deleted), this fails rather than falling back to a
-    /// random IPv4. The next poll retries.
+    /// random IPv4. The next poll retries. The same applies to a configured
+    /// firewall: a server is never created without it.
     ///
     /// # Arguments
     /// * `name` - Name of the server
@@ -444,6 +539,10 @@ impl HetznerClient {
                 .config
                 .primary_ipv4_id
                 .map(CreateServerPublicNet::with_primary_ipv4),
+            firewalls: self
+                .config
+                .firewall_id
+                .map(|firewall| vec![CreateServerFirewall { firewall }]),
         };
 
         if let Some(volume_id) = self.config.volume_id {
@@ -451,6 +550,9 @@ impl HetznerClient {
         }
         if let Some(primary_ipv4_id) = self.config.primary_ipv4_id {
             info!("  Assigning Primary IPv4: {}", primary_ipv4_id);
+        }
+        if let Some(firewall_id) = self.config.firewall_id {
+            info!("  Applying firewall: {}", firewall_id);
         }
 
         let response: CreateServerResponse = self.post("/servers", &request).await?;
@@ -537,6 +639,33 @@ impl HetznerClient {
         Ok(primary_ip)
     }
 
+    /// Verifies that the firewall exists.
+    ///
+    /// Whether it is applied to the current runner server is left to the caller,
+    /// which knows that server.
+    ///
+    /// # Arguments
+    /// * `firewall_id` - ID of the firewall to check
+    ///
+    /// # Returns
+    /// The firewall information
+    pub async fn verify_firewall(&self, firewall_id: u64) -> Result<Firewall, HetznerError> {
+        info!("Verifying firewall: {}", firewall_id);
+
+        let endpoint = format!("/firewalls/{}", firewall_id);
+        let result = self.get::<FirewallResponse>(&endpoint).await;
+        let firewall = validate_firewall(firewall_id, result)?;
+
+        info!(
+            "Firewall verified: {} (ID: {}, inbound rules: {}, outbound rules: {})",
+            firewall.name,
+            firewall.id,
+            firewall.rule_count("in"),
+            firewall.rule_count("out")
+        );
+        Ok(firewall)
+    }
+
     /// Deletes a server by its ID.
     ///
     /// Attached volumes are not deleted: Hetzner detaches them automatically,
@@ -563,7 +692,11 @@ impl HetznerClient {
 mod tests {
     use super::*;
 
-    fn request(volumes: Option<Vec<u64>>, primary_ipv4_id: Option<u64>) -> CreateServerRequest {
+    fn request(
+        volumes: Option<Vec<u64>>,
+        primary_ipv4_id: Option<u64>,
+        firewall_id: Option<u64>,
+    ) -> CreateServerRequest {
         CreateServerRequest {
             name: "flexi-runner".to_string(),
             server_type: "ccx23".to_string(),
@@ -574,12 +707,13 @@ mod tests {
             volumes,
             automount: false,
             public_net: primary_ipv4_id.map(CreateServerPublicNet::with_primary_ipv4),
+            firewalls: firewall_id.map(|firewall| vec![CreateServerFirewall { firewall }]),
         }
     }
 
     #[test]
     fn test_create_server_request_without_volume() {
-        let json = serde_json::to_value(request(None, None)).unwrap();
+        let json = serde_json::to_value(request(None, None, None)).unwrap();
 
         assert!(json.get("volumes").is_none());
         assert_eq!(json["automount"], serde_json::json!(false));
@@ -587,7 +721,7 @@ mod tests {
 
     #[test]
     fn test_create_server_request_with_volume() {
-        let json = serde_json::to_value(request(Some(vec![123]), None)).unwrap();
+        let json = serde_json::to_value(request(Some(vec![123]), None, None)).unwrap();
 
         assert_eq!(json["volumes"], serde_json::json!([123]));
         assert_eq!(json["automount"], serde_json::json!(false));
@@ -607,10 +741,10 @@ mod tests {
     }
 
     #[test]
-    fn test_create_server_request_without_primary_ip_is_unchanged() {
-        let json = serde_json::to_value(request(None, None)).unwrap();
+    fn test_create_server_request_without_options_is_unchanged() {
+        let json = serde_json::to_value(request(None, None, None)).unwrap();
 
-        // The request as it was before Primary IP support
+        // The request as it was before Primary IP and firewall support
         assert_eq!(
             json,
             serde_json::json!({
@@ -627,7 +761,7 @@ mod tests {
 
     #[test]
     fn test_create_server_request_with_primary_ip() {
-        let json = serde_json::to_value(request(None, Some(42))).unwrap();
+        let json = serde_json::to_value(request(None, Some(42), None)).unwrap();
 
         assert_eq!(
             json["public_net"],
@@ -750,6 +884,93 @@ mod tests {
         assert!(matches!(
             validate_primary_ip(42, Ok(response), "nbg1"),
             Err(HetznerError::PrimaryIpAutoDelete(42))
+        ));
+    }
+
+    #[test]
+    fn test_create_server_request_with_firewall() {
+        let json = serde_json::to_value(request(None, None, Some(38))).unwrap();
+
+        assert_eq!(json["firewalls"], serde_json::json!([{"firewall": 38}]));
+        assert!(json.get("public_net").is_none());
+    }
+
+    /// Firewall API response in the format documented by Hetzner.
+    fn firewall_response(
+        rules: serde_json::Value,
+        applied_to: serde_json::Value,
+    ) -> FirewallResponse {
+        serde_json::from_value(serde_json::json!({"firewall": {
+            "id": 38,
+            "name": "gitlab-runner",
+            "labels": {},
+            "created": "2026-12-01T12:00:00Z",
+            "rules": rules,
+            "applied_to": applied_to
+        }}))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_firewall_response_parsing_unused() {
+        let firewall = firewall_response(serde_json::json!([]), serde_json::json!([])).firewall;
+
+        assert_eq!(firewall.id, 38);
+        assert_eq!(firewall.name, "gitlab-runner");
+        assert_eq!(firewall.rule_count("in"), 0);
+        assert_eq!(firewall.rule_count("out"), 0);
+        assert!(!firewall.is_applied_to_server(17));
+    }
+
+    #[test]
+    fn test_firewall_response_parsing_applied() {
+        let firewall = firewall_response(
+            serde_json::json!([{
+                "description": "SSH",
+                "direction": "in",
+                "protocol": "tcp",
+                "port": "22",
+                "source_ips": ["192.0.2.1/32"],
+                "destination_ips": []
+            }]),
+            serde_json::json!([
+                {"type": "server", "server": {"id": 17}},
+                {
+                    "type": "label_selector",
+                    "label_selector": {"selector": "env=prod"},
+                    "applied_to_resources": [{"type": "server", "server": {"id": 18}}]
+                }
+            ]),
+        )
+        .firewall;
+
+        assert_eq!(firewall.rule_count("in"), 1);
+        assert_eq!(firewall.rule_count("out"), 0);
+        // Directly and via label selector
+        assert!(firewall.is_applied_to_server(17));
+        assert!(firewall.is_applied_to_server(18));
+        assert!(!firewall.is_applied_to_server(19));
+    }
+
+    #[test]
+    fn test_validate_firewall() {
+        let api_error = |status| {
+            Err(HetznerError::Api {
+                status,
+                message: "error".to_string(),
+            })
+        };
+        let response = firewall_response(serde_json::json!([]), serde_json::json!([]));
+
+        assert_eq!(validate_firewall(38, Ok(response)).unwrap().id, 38);
+        assert!(matches!(
+            validate_firewall(38, api_error(404)),
+            Err(HetznerError::FirewallNotFound(38))
+        ));
+        // Other API errors are passed through
+        assert!(matches!(
+            validate_firewall(38, api_error(401)),
+            Err(HetznerError::Api { status: 401, .. })
         ));
     }
 }

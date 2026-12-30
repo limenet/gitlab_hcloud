@@ -88,6 +88,9 @@ ssh_key_name = "my-ssh-key"
 # Optional: ID of a persistent Hetzner Primary IPv4, so every runner server has the
 # same public IPv4 (see README). Must be in the same location, with auto_delete off.
 # primary_ipv4_id = 87654321
+# Optional, but recommended: ID of a Hetzner Firewall that is applied to every runner
+# server (see README). Without it, the server is reachable from the whole internet.
+# firewall_id = 1234567
 
 [runner]
 # Name of the server in Hetzner Cloud
@@ -207,6 +210,11 @@ async fn main() -> Result<()> {
     // Verify the Primary IPv4 (fail fast if it can't be used for our servers)
     if let Some(primary_ipv4_id) = config.hetzner.primary_ipv4_id {
         verify_primary_ipv4(&hetzner_client, primary_ipv4_id, &state).await?;
+    }
+
+    // Verify the firewall (fail fast if it is missing)
+    if let Some(firewall_id) = config.hetzner.firewall_id {
+        verify_runner_firewall(&hetzner_client, firewall_id, &state).await?;
     }
 
     // Polling interval (Debug: 15s, Release: from config)
@@ -401,6 +409,37 @@ async fn verify_primary_ipv4(
             "Current runner (ID: {}) doesn't have Primary IP {} - it takes effect with the next server",
             server_id, primary_ipv4_id
         );
+    }
+
+    Ok(())
+}
+
+/// Verifies the firewall at startup.
+///
+/// Fails if the firewall doesn't exist. Warns if the current runner isn't protected
+/// by it. A running server is never changed: the firewall is applied to the next one.
+async fn verify_runner_firewall(
+    hetzner_client: &HetznerClient,
+    firewall_id: u64,
+    state: &OrchestratorState,
+) -> Result<()> {
+    let firewall = hetzner_client
+        .verify_firewall(firewall_id)
+        .await
+        .context("Error verifying firewall")?;
+
+    if let Some(runner) = &state.runner {
+        if firewall.is_applied_to_server(runner.server_id) {
+            info!(
+                "Firewall {} is applied to the current runner (ID: {})",
+                firewall_id, runner.server_id
+            );
+        } else {
+            warn!(
+                "Firewall {} is NOT applied to the current runner (ID: {}) - it takes effect with the next server",
+                firewall_id, runner.server_id
+            );
+        }
     }
 
     Ok(())

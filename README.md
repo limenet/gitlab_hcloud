@@ -11,6 +11,7 @@ Automatic provisioning of Hetzner Cloud servers as GitLab CI runners - **pay onl
 - **CSV logging** - documents all server starts/stops with reason and duration
 - **Rotating log files** - daily rotation
 - **Optional persistent cache volume** - the GitLab Runner cache survives server re-creation, with automatic expiry
+- **Optional static IPv4 address** - every runner server has the same public IPv4, e.g. for firewall rules
 
 ## Architecture
 
@@ -105,6 +106,7 @@ location = "nbg1"          # Nuremberg
 image = "ubuntu-24.04"
 ssh_key_name = "my-ssh-key"
 # volume_id = 12345678     # optional: persistent cache volume (see below)
+# primary_ipv4_id = 87654321  # optional: static IPv4 address (see below)
 
 [runner]
 name = "flexi-runner"
@@ -170,6 +172,52 @@ Remove any `[runners.cache]` section (e.g. S3), so the runner uses the local cac
 - If the volume can't be mounted, an error is logged to the server console, and the runner still
   starts without a persistent cache.
 - Deleting the server doesn't delete the volume: Hetzner detaches it automatically.
+
+## Static IPv4 address
+
+By default, every new runner server gets a random public IPv4. Optionally, a
+[Hetzner Primary IP](https://docs.hetzner.com/cloud/servers/primary-ips/overview) can be assigned
+to every runner server instead, so the address stays the same. Firewalls of other servers can then
+allow access (e.g. SSH for deployments) from only that address.
+
+### 1. Create the Primary IP (once)
+
+Create the Primary IP in the **same Hetzner project** as the runner and in the **same location** as
+`hetzner.location`. Leave it **unassigned** and **auto-delete off** (the default), either in the
+Hetzner Cloud Console or with the `hcloud` CLI:
+
+```bash
+hcloud primary-ip create --name gitlab-runner --type ipv4 --location nbg1
+```
+
+The orchestrator never creates, changes or deletes the Primary IP; it only assigns it to new servers.
+
+### 2. Configure the orchestrator
+
+Put the Primary IP's ID in `config/config.toml`:
+
+```toml
+[hetzner]
+primary_ipv4_id = 87654321
+```
+
+On startup, the orchestrator checks that the Primary IP exists, is an IPv4, is in
+`hetzner.location` and has auto-delete off, and exits with an error if not. It logs a warning if
+the Primary IP is assigned to something other than the current runner. It also logs the IP address,
+so you can copy it into your firewall rules.
+
+If a runner server is already running without the Primary IP, it is left as it is. The Primary IP
+takes effect with the next server.
+
+### Notes
+
+- **One Primary IP = one runner at a time.** If it is still assigned (e.g. while the old server is
+  being deleted), server creation fails and is retried on the next poll. The orchestrator never
+  falls back to a random IPv4.
+- **It is billed even while no server exists**, until you delete the Primary IP.
+- **Only IPv4 is fixed.** The IPv6 address still changes with each server, so connections to other
+  servers must use IPv4 for the firewall rule to match.
+- Deleting the server doesn't delete the Primary IP: Hetzner unassigns it automatically.
 
 ## Debug vs Release
 

@@ -61,6 +61,10 @@ pub struct HetznerConfig {
     /// holds the GitLab Runner cache. It is attached at server creation and
     /// mounted at `/mnt/cache`. If absent, no volume is used.
     pub volume_id: Option<u64>,
+    /// Optional ID of a persistent Hetzner Primary IPv4 that is assigned to every
+    /// runner server at creation, so its public IPv4 stays the same. If absent,
+    /// each server gets a new random IPv4.
+    pub primary_ipv4_id: Option<u64>,
 }
 
 /// Runner-specific configuration.
@@ -158,6 +162,9 @@ impl Config {
                 volume_id, config.runner.cache_expiry_days
             );
         }
+        if let Some(primary_ipv4_id) = config.hetzner.primary_ipv4_id {
+            info!("  Primary IPv4: {}", primary_ipv4_id);
+        }
 
         Ok(config)
     }
@@ -231,5 +238,23 @@ name = "flexi-runner"
 
         assert_eq!(config.hetzner.volume_id, Some(12345678));
         assert_eq!(config.runner.cache_expiry_days, 14);
+    }
+
+    #[test]
+    fn test_primary_ipv4_default() {
+        let config: Config = toml::from_str(MINIMAL_CONFIG).unwrap();
+
+        assert_eq!(config.hetzner.primary_ipv4_id, None);
+    }
+
+    #[test]
+    fn test_primary_ipv4_explicit_value() {
+        let content = MINIMAL_CONFIG.replace(
+            "ssh_key_name = \"my-ssh-key\"",
+            "ssh_key_name = \"my-ssh-key\"\nprimary_ipv4_id = 87654321",
+        );
+        let config: Config = toml::from_str(&content).unwrap();
+
+        assert_eq!(config.hetzner.primary_ipv4_id, Some(87654321));
     }
 }

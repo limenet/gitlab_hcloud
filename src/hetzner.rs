@@ -41,6 +41,28 @@ pub enum HetznerError {
         volume_location: String,
         configured: String,
     },
+
+    #[error("Primary IP {0} not found in Hetzner Cloud (check hetzner.primary_ipv4_id)")]
+    PrimaryIpNotFound(u64),
+
+    #[error(
+        "Primary IP {primary_ip_id} is of type '{ip_type}', but 'ipv4' is required (check hetzner.primary_ipv4_id)"
+    )]
+    PrimaryIpWrongType { primary_ip_id: u64, ip_type: String },
+
+    #[error(
+        "Primary IP {primary_ip_id} is in location '{ip_location}', but servers are created in '{configured}' (hetzner.location) - Primary IPs can only be assigned within the same location"
+    )]
+    PrimaryIpLocationMismatch {
+        primary_ip_id: u64,
+        ip_location: String,
+        configured: String,
+    },
+
+    #[error(
+        "Primary IP {0} has auto_delete enabled and would be deleted together with the runner server - disable auto_delete on the Primary IP first"
+    )]
+    PrimaryIpAutoDelete(u64),
 }
 
 /// Hetzner server information.
@@ -90,16 +112,46 @@ pub struct Volume {
     /// ID of the server the volume is attached to, if any
     pub server: Option<u64>,
     /// Location of the volume
-    pub location: VolumeLocation,
+    pub location: Location,
     /// Filesystem the volume was formatted with via the API (None if unknown)
     pub format: Option<String>,
 }
 
-/// Location of a volume.
+/// Location of a volume or Primary IP.
 #[derive(Debug, Deserialize, Clone)]
-pub struct VolumeLocation {
+pub struct Location {
     /// Location name (e.g., "nbg1")
     pub name: String,
+}
+
+/// Hetzner Primary IP information.
+#[derive(Debug, Deserialize, Clone)]
+pub struct PrimaryIp {
+    /// Primary IP ID
+    pub id: u64,
+    /// Primary IP name
+    pub name: String,
+    /// IP address
+    pub ip: String,
+    /// IP version ("ipv4" or "ipv6")
+    #[serde(rename = "type")]
+    pub ip_type: String,
+    /// Whether the Primary IP is deleted along with the resource it is assigned to
+    pub auto_delete: bool,
+    /// Type of the resource the Primary IP is assigned to. Kept as a string, as
+    /// it isn't always "server": "unassigned" and Load Balancers are possible too.
+    pub assignee_type: String,
+    /// ID of the resource the Primary IP is assigned to, if any
+    pub assignee_id: Option<u64>,
+    /// Location of the Primary IP
+    pub location: Location,
+}
+
+impl PrimaryIp {
+    /// Returns true if the Primary IP is assigned to the given server.
+    pub fn is_assigned_to_server(&self, server_id: u64) -> bool {
+        self.assignee_type == "server" && self.assignee_id == Some(server_id)
+    }
 }
 
 /// Request body for server creation.
@@ -116,6 +168,29 @@ struct CreateServerRequest {
     volumes: Option<Vec<u64>>,
     /// Always false: the volume is mounted via cloud-init instead
     automount: bool,
+    /// Public network options (omitted when None, i.e. Hetzner's defaults apply)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_net: Option<CreateServerPublicNet>,
+}
+
+/// Public network options for server creation with a persistent Primary IPv4.
+#[derive(Debug, Serialize)]
+struct CreateServerPublicNet {
+    enable_ipv4: bool,
+    enable_ipv6: bool,
+    /// ID of the Primary IPv4 to assign
+    ipv4: u64,
+}
+
+impl CreateServerPublicNet {
+    /// Uses the given Primary IPv4. IPv6 stays enabled, with a new address per server.
+    fn with_primary_ipv4(primary_ipv4_id: u64) -> Self {
+        Self {
+            enable_ipv4: true,
+            enable_ipv6: true,
+            ipv4: primary_ipv4_id,
+        }
+    }
 }
 
 /// API response for server creation.
@@ -136,10 +211,56 @@ struct VolumeResponse {
     volume: Volume,
 }
 
+/// API response for a single Primary IP.
+#[derive(Debug, Deserialize)]
+struct PrimaryIpResponse {
+    primary_ip: PrimaryIp,
+}
+
 /// API response for SSH key list.
 #[derive(Debug, Deserialize)]
 struct SshKeysResponse {
     ssh_keys: Vec<SshKey>,
+}
+
+/// Validates the API result for the configured Primary IP.
+///
+/// Fails if the Primary IP doesn't exist, isn't an IPv4, is in a different
+/// location than the servers, or would be deleted along with a server.
+/// Free of HTTP calls, so it can be tested on its own.
+fn validate_primary_ip(
+    primary_ip_id: u64,
+    result: Result<PrimaryIpResponse, HetznerError>,
+    configured_location: &str,
+) -> Result<PrimaryIp, HetznerError> {
+    let primary_ip = match result {
+        Ok(response) => response.primary_ip,
+        Err(HetznerError::Api { status: 404, .. }) => {
+            return Err(HetznerError::PrimaryIpNotFound(primary_ip_id))
+        }
+        Err(e) => return Err(e),
+    };
+
+    if primary_ip.ip_type != "ipv4" {
+        return Err(HetznerError::PrimaryIpWrongType {
+            primary_ip_id,
+            ip_type: primary_ip.ip_type,
+        });
+    }
+
+    if primary_ip.location.name != configured_location {
+        return Err(HetznerError::PrimaryIpLocationMismatch {
+            primary_ip_id,
+            ip_location: primary_ip.location.name,
+            configured: configured_location.to_string(),
+        });
+    }
+
+    if primary_ip.auto_delete {
+        return Err(HetznerError::PrimaryIpAutoDelete(primary_ip_id));
+    }
+
+    Ok(primary_ip)
 }
 
 /// Hetzner API client.
@@ -293,6 +414,10 @@ impl HetznerClient {
 
     /// Creates a new server.
     ///
+    /// If a Primary IPv4 is configured but can't be assigned (e.g. the previous
+    /// server is still being deleted), this fails rather than falling back to a
+    /// random IPv4. The next poll retries.
+    ///
     /// # Arguments
     /// * `name` - Name of the server
     /// * `user_data` - Cloud-init configuration (base64-encoded or plain)
@@ -315,10 +440,17 @@ impl HetznerClient {
             user_data: user_data.to_string(),
             volumes: self.config.volume_id.map(|id| vec![id]),
             automount: false,
+            public_net: self
+                .config
+                .primary_ipv4_id
+                .map(CreateServerPublicNet::with_primary_ipv4),
         };
 
         if let Some(volume_id) = self.config.volume_id {
             info!("  Attaching cache volume: {}", volume_id);
+        }
+        if let Some(primary_ipv4_id) = self.config.primary_ipv4_id {
+            info!("  Assigning Primary IPv4: {}", primary_ipv4_id);
         }
 
         let response: CreateServerResponse = self.post("/servers", &request).await?;
@@ -380,10 +512,36 @@ impl HetznerClient {
         Ok(volume)
     }
 
+    /// Verifies that the Primary IP exists and is usable by our servers.
+    ///
+    /// Fails if the Primary IP doesn't exist, isn't an IPv4, is in a different
+    /// location than `hetzner.location` or has `auto_delete` enabled. Whether it is
+    /// assigned elsewhere is left to the caller, which knows the current runner server.
+    ///
+    /// # Arguments
+    /// * `primary_ip_id` - ID of the Primary IP to check
+    ///
+    /// # Returns
+    /// The Primary IP information
+    pub async fn verify_primary_ip(&self, primary_ip_id: u64) -> Result<PrimaryIp, HetznerError> {
+        info!("Verifying Primary IP: {}", primary_ip_id);
+
+        let endpoint = format!("/primary_ips/{}", primary_ip_id);
+        let result = self.get::<PrimaryIpResponse>(&endpoint).await;
+        let primary_ip = validate_primary_ip(primary_ip_id, result, &self.config.location)?;
+
+        info!(
+            "Primary IP verified: {} (ID: {}, location: {}, IPv4: {})",
+            primary_ip.name, primary_ip.id, primary_ip.location.name, primary_ip.ip
+        );
+        Ok(primary_ip)
+    }
+
     /// Deletes a server by its ID.
     ///
     /// Attached volumes are not deleted: Hetzner detaches them automatically,
-    /// so the cache volume survives the server.
+    /// so the cache volume survives the server. The same applies to a Primary IP
+    /// without `auto_delete`, which is checked at startup.
     ///
     /// # Arguments
     /// * `server_id` - ID of the server to delete
@@ -405,7 +563,7 @@ impl HetznerClient {
 mod tests {
     use super::*;
 
-    fn request(volumes: Option<Vec<u64>>) -> CreateServerRequest {
+    fn request(volumes: Option<Vec<u64>>, primary_ipv4_id: Option<u64>) -> CreateServerRequest {
         CreateServerRequest {
             name: "flexi-runner".to_string(),
             server_type: "ccx23".to_string(),
@@ -415,12 +573,13 @@ mod tests {
             user_data: "#cloud-config".to_string(),
             volumes,
             automount: false,
+            public_net: primary_ipv4_id.map(CreateServerPublicNet::with_primary_ipv4),
         }
     }
 
     #[test]
     fn test_create_server_request_without_volume() {
-        let json = serde_json::to_value(request(None)).unwrap();
+        let json = serde_json::to_value(request(None, None)).unwrap();
 
         assert!(json.get("volumes").is_none());
         assert_eq!(json["automount"], serde_json::json!(false));
@@ -428,7 +587,7 @@ mod tests {
 
     #[test]
     fn test_create_server_request_with_volume() {
-        let json = serde_json::to_value(request(Some(vec![123]))).unwrap();
+        let json = serde_json::to_value(request(Some(vec![123]), None)).unwrap();
 
         assert_eq!(json["volumes"], serde_json::json!([123]));
         assert_eq!(json["automount"], serde_json::json!(false));
@@ -445,5 +604,152 @@ mod tests {
         assert_eq!(response.volume.server, None);
         assert_eq!(response.volume.location.name, "nbg1");
         assert_eq!(response.volume.format.as_deref(), Some("ext4"));
+    }
+
+    #[test]
+    fn test_create_server_request_without_primary_ip_is_unchanged() {
+        let json = serde_json::to_value(request(None, None)).unwrap();
+
+        // The request as it was before Primary IP support
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "name": "flexi-runner",
+                "server_type": "ccx23",
+                "image": "ubuntu-24.04",
+                "location": "nbg1",
+                "ssh_keys": [1],
+                "user_data": "#cloud-config",
+                "automount": false,
+            })
+        );
+    }
+
+    #[test]
+    fn test_create_server_request_with_primary_ip() {
+        let json = serde_json::to_value(request(None, Some(42))).unwrap();
+
+        assert_eq!(
+            json["public_net"],
+            serde_json::json!({"enable_ipv4": true, "enable_ipv6": true, "ipv4": 42})
+        );
+    }
+
+    /// Primary IP API response in the format documented by Hetzner, usable by our servers.
+    fn primary_ip_json() -> serde_json::Value {
+        serde_json::json!({"primary_ip": {
+            "id": 42,
+            "name": "gitlab-runner",
+            "labels": {},
+            "created": "2026-12-01T12:00:00Z",
+            "blocked": false,
+            "location": {"id": 2, "name": "nbg1", "network_zone": "eu-central"},
+            "ip": "192.0.2.10",
+            "dns_ptr": [{"ip": "192.0.2.10", "dns_ptr": "runner.example.com"}],
+            "protection": {"delete": false},
+            "type": "ipv4",
+            "auto_delete": false,
+            "assignee_type": "unassigned",
+            "assignee_id": null
+        }})
+    }
+
+    /// Response from `primary_ip_json()` with one field replaced.
+    fn primary_ip_response(field: &str, value: serde_json::Value) -> PrimaryIpResponse {
+        let mut json = primary_ip_json();
+        json["primary_ip"][field] = value;
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn test_primary_ip_response_parsing_unassigned() {
+        let response: PrimaryIpResponse = serde_json::from_value(primary_ip_json()).unwrap();
+        let primary_ip = response.primary_ip;
+
+        assert_eq!(primary_ip.id, 42);
+        assert_eq!(primary_ip.name, "gitlab-runner");
+        assert_eq!(primary_ip.ip, "192.0.2.10");
+        assert_eq!(primary_ip.ip_type, "ipv4");
+        assert_eq!(primary_ip.location.name, "nbg1");
+        assert!(!primary_ip.auto_delete);
+        assert_eq!(primary_ip.assignee_type, "unassigned");
+        assert_eq!(primary_ip.assignee_id, None);
+        assert!(!primary_ip.is_assigned_to_server(17));
+    }
+
+    #[test]
+    fn test_primary_ip_response_parsing_assigned() {
+        let mut json = primary_ip_json();
+        json["primary_ip"]["assignee_type"] = "server".into();
+        json["primary_ip"]["assignee_id"] = 17.into();
+        let response: PrimaryIpResponse = serde_json::from_value(json.clone()).unwrap();
+
+        assert_eq!(response.primary_ip.assignee_id, Some(17));
+        assert!(response.primary_ip.is_assigned_to_server(17));
+        assert!(!response.primary_ip.is_assigned_to_server(18));
+
+        // Same ID, but a different kind of resource
+        json["primary_ip"]["assignee_type"] = "load_balancer".into();
+        let response: PrimaryIpResponse = serde_json::from_value(json).unwrap();
+        assert!(!response.primary_ip.is_assigned_to_server(17));
+    }
+
+    #[test]
+    fn test_validate_primary_ip_ok() {
+        let response = serde_json::from_value(primary_ip_json()).unwrap();
+
+        let primary_ip = validate_primary_ip(42, Ok(response), "nbg1").unwrap();
+        assert_eq!(primary_ip.ip, "192.0.2.10");
+    }
+
+    #[test]
+    fn test_validate_primary_ip_not_found() {
+        let api_error = |status| {
+            Err(HetznerError::Api {
+                status,
+                message: "error".to_string(),
+            })
+        };
+
+        assert!(matches!(
+            validate_primary_ip(42, api_error(404), "nbg1"),
+            Err(HetznerError::PrimaryIpNotFound(42))
+        ));
+        // Other API errors are passed through
+        assert!(matches!(
+            validate_primary_ip(42, api_error(401), "nbg1"),
+            Err(HetznerError::Api { status: 401, .. })
+        ));
+    }
+
+    #[test]
+    fn test_validate_primary_ip_wrong_type() {
+        let response = primary_ip_response("type", "ipv6".into());
+
+        assert!(matches!(
+            validate_primary_ip(42, Ok(response), "nbg1"),
+            Err(HetznerError::PrimaryIpWrongType { ip_type, .. }) if ip_type == "ipv6"
+        ));
+    }
+
+    #[test]
+    fn test_validate_primary_ip_location_mismatch() {
+        let response = primary_ip_response("location", serde_json::json!({"name": "fsn1"}));
+
+        assert!(matches!(
+            validate_primary_ip(42, Ok(response), "nbg1"),
+            Err(HetznerError::PrimaryIpLocationMismatch { ip_location, configured, .. })
+                if ip_location == "fsn1" && configured == "nbg1"
+        ));
+    }
+
+    #[test]
+    fn test_validate_primary_ip_auto_delete() {
+        let response = primary_ip_response("auto_delete", true.into());
+
+        assert!(matches!(
+            validate_primary_ip(42, Ok(response), "nbg1"),
+            Err(HetznerError::PrimaryIpAutoDelete(42))
+        ));
     }
 }

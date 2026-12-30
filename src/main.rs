@@ -85,6 +85,9 @@ ssh_key_name = "my-ssh-key"
 # Optional: ID of a persistent Hetzner Volume for the runner cache (see README).
 # Must be in the same location, unattached and formatted ext4.
 # volume_id = 12345678
+# Optional: ID of a persistent Hetzner Primary IPv4, so every runner server has the
+# same public IPv4 (see README). Must be in the same location, with auto_delete off.
+# primary_ipv4_id = 87654321
 
 [runner]
 # Name of the server in Hetzner Cloud
@@ -199,6 +202,11 @@ async fn main() -> Result<()> {
     // Verify the cache volume (fail fast if it is missing or in the wrong location)
     if let Some(volume_id) = config.hetzner.volume_id {
         verify_cache_volume(&hetzner_client, volume_id, &state).await?;
+    }
+
+    // Verify the Primary IPv4 (fail fast if it can't be used for our servers)
+    if let Some(primary_ipv4_id) = config.hetzner.primary_ipv4_id {
+        verify_primary_ipv4(&hetzner_client, primary_ipv4_id, &state).await?;
     }
 
     // Polling interval (Debug: 15s, Release: from config)
@@ -343,6 +351,56 @@ async fn verify_cache_volume(
         None => {
             info!("Cache volume {} is not attached - ready to use", volume_id);
         }
+    }
+
+    Ok(())
+}
+
+/// Verifies the persistent Primary IPv4 at startup.
+///
+/// Fails if the Primary IP can't be used for our servers. Warns if it is assigned
+/// to anything other than our current runner, as server creation will then fail
+/// until it is unassigned. A running server is never changed: if it doesn't have
+/// the Primary IP, the next server will.
+async fn verify_primary_ipv4(
+    hetzner_client: &HetznerClient,
+    primary_ipv4_id: u64,
+    state: &OrchestratorState,
+) -> Result<()> {
+    let primary_ip = hetzner_client
+        .verify_primary_ip(primary_ipv4_id)
+        .await
+        .context("Error verifying Primary IP")?;
+
+    let runner_server_id = state.runner.as_ref().map(|r| r.server_id);
+    if let Some(server_id) = runner_server_id.filter(|id| primary_ip.is_assigned_to_server(*id)) {
+        info!(
+            "Primary IP {} ({}) is assigned to the current runner (ID: {})",
+            primary_ipv4_id, primary_ip.ip, server_id
+        );
+        return Ok(());
+    }
+
+    match primary_ip.assignee_id {
+        Some(assignee_id) => {
+            warn!(
+                "Primary IP {} ({}) is assigned to another resource ({}, ID: {}) - creating a runner will fail until it is unassigned",
+                primary_ipv4_id, primary_ip.ip, primary_ip.assignee_type, assignee_id
+            );
+        }
+        None => {
+            info!(
+                "Primary IP {} ({}) is not assigned - ready to use",
+                primary_ipv4_id, primary_ip.ip
+            );
+        }
+    }
+
+    if let Some(server_id) = runner_server_id {
+        info!(
+            "Current runner (ID: {}) doesn't have Primary IP {} - it takes effect with the next server",
+            server_id, primary_ipv4_id
+        );
     }
 
     Ok(())
